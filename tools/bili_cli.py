@@ -28,6 +28,28 @@ def emit(result: dict, code: int = 0) -> None:
     sys.exit(code)
 
 
+def emit_publish_result(raw, label: str) -> None:
+    """统一发布工具的返回为 {ok, result, error}。
+
+    旧版失败时只返回 {"ok": false, "result": {"success": false, "error": "真实原因"}}，
+    顶层没有 error；而 hub 的 bili-draft.js 只读顶层 error，于是真实原因被吞成
+    「发布失败」，QQ 里看不出到底是限频、凭据过期还是网络问题。这里把原因提到顶层。
+    """
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, TypeError):
+        emit({"ok": False, "error": f"{label} 返回非 JSON：{str(raw)[:300]}"}, 1)
+        return
+    if not isinstance(data, dict):
+        emit({"ok": False, "error": f"{label} 返回非对象：{str(data)[:300]}"}, 1)
+        return
+    ok = bool(data.get("success"))
+    out = {"ok": ok, "result": data}
+    if not ok:
+        out["error"] = str(data.get("error") or data.get("message") or "B站发布接口返回失败（未给出原因）")
+    emit(out, 0 if ok else 1)
+
+
 async def cmd_cred_status(args) -> None:
     try:
         raw = await mcp_server.bili_check_credential()
@@ -45,9 +67,7 @@ async def cmd_send_dynamic(args) -> None:
         topic_id=args.topic_id,
         schedule_time=args.schedule_ts,
     )
-    data = json.loads(raw) if isinstance(raw, str) else raw
-    ok = bool(data.get("success")) if isinstance(data, dict) else False
-    emit({"ok": ok, "result": data}, 0 if ok else 1)
+    emit_publish_result(raw, "bili_send_dynamic")
 
 
 async def cmd_send_opus(args) -> None:
@@ -57,9 +77,7 @@ async def cmd_send_opus(args) -> None:
         content=args.content,
         images=images or None,
     )
-    data = json.loads(raw) if isinstance(raw, str) else raw
-    ok = bool(data.get("success")) if isinstance(data, dict) else False
-    emit({"ok": ok, "result": data}, 0 if ok else 1)
+    emit_publish_result(raw, "bili_send_opus")
 
 
 def main() -> None:

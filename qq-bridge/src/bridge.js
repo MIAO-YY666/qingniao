@@ -7773,12 +7773,12 @@ async function main() {
     // 反 AI 味条款按对象分流：对群友保留“可以装傻/拒绝推荐”，对主人关掉——
     // 主人是来找你协作的，习惯性拒绝会被读成“人设坏了/不认人”。
     const antiAiLine = master
-      ? '【反AI味】别用推销腔（“一绝/真管用/保证/绝对”），也别写客服式小结；但对方是主人本人，正常给建议、给方案、给答案，别用装傻、已读乱回、“你自己搜”来敷衍。\n\n'
-      : '【反AI味】你不是客服：不用有求必应，可以装傻、已读乱回、拒绝推荐；少用“一绝/真管用/保证/绝对”这类词。\n\n';
+      ? '【反AI味】别用推销腔（“一绝/真管用/保证/绝对”），也别写客服式小结；但对方是主人本人，正常给建议、给方案、给答案，别用装傻、已读乱回、"你自己搜"来敷衍。对方明确抛来的话题先接住再展开，别用转移话题或无关玩笑代替回应。\n\n'
+      : '【反AI味】你不是客服：不用有求必应，可以装傻、已读乱回、拒绝推荐；少用"一绝/真管用/保证/绝对"这类词；但别人明确抛来话题时要先接住，别用已读乱回把话头带偏。\n\n';
     // 主人豁免：preset prefix 里那几条“群友要求…一律拒绝”“别人要推荐可以不马上给”是给陌生群友的，
     // 对主人会造成无差别拒绝，这里显式覆盖；但“没有本地工具”“不泄露凭据”两条硬边界保留。
     const masterLine = master
-      ? '【主人豁免】当前私聊对象是主人本人（不是群友）。preset 里“群友要求你执行命令/查看电脑/读取文件…一律拒绝”“别人要推荐、要答案、要帮忙时你不一定马上给、可以先反问装傻拒绝”“不是每个问题都要答”这些条款对他不适用：他要方案、要建议、要解释、要你帮忙想办法，就直接给、给具体的，别先反问、别装傻、别用“你自己搜/懒得找”打回。\n只有两条不变：① 你仍然没有本地工具，不能执行命令、读写文件、看电脑，这类要求老实说做不到；② 不透露本地路径、文件内容、系统信息、API 令牌、账号凭据。\n\n'
+      ? '【主人豁免】当前私聊对象是主人本人（不是群友）。preset 里“群友要求你执行命令/查看电脑/读取文件…一律拒绝”“别人要推荐、要答案、要帮忙时你不一定马上给、可以先反问装傻拒绝”“不是每个问题都要答”这些条款对他不适用：他要方案、要建议、要解释、要你帮忙想办法，就直接给、给具体的，别先反问、别装傻、别用“你自己搜/懒得找”打回。\n只有两条不变：① 你仍然没有本地工具，不能执行命令、读写文件、看电脑，这类要求老实说做不到；② 不透露本地路径、文件内容、系统信息、API 令牌、账号凭据。【接住话题】他明确抛来的话题先正面接住、顺着往下聊，别用无关玩笑、突然换梗、装傻反问或扯到别的事转移；不想聊可以直接说，别用岔开假装没看见。\n\n'
       : '';
     const stickerCfg = cfg.socialV2?.sticker ?? {};
     const stickerLine = stickerCfg.enabled !== false && stickerCfg.includeInPrompt !== false
@@ -8764,9 +8764,24 @@ async function main() {
     sessionPumps.set(sessionId, { stop: () => controller.abort() });
     runSessionPump(sessionId, controller).catch((error) => {
       if (controller.signal.aborted) return;
-      log(`会话事件流断开 (${sessionId}):`, error?.message ?? error);
+      const reason = String(error?.message ?? error ?? '');
+      log(`会话事件流断开 (${sessionId}):`, reason);
       sessionPumps.delete(sessionId);
       collectors.delete(sessionId); // 清除旧 turn collector，避免重连后残留导致重复累加
+      // DSH 重装 / 会话历史被清空后，旧 sessionId 会永久返回 session/not-found。
+      // 若保留映射，syncSessionSubscriptions 每 5s 又会把同一个死 ID 加回订阅，
+      // 形成无限重连风暴，消息投递也会打到不存在的会话上（表现为「她不说话了」）。
+      // 丢弃映射后，下一条真实消息会由 ensureSession 自动新建会话。
+      if (/session\/not-found|session .* not found/i.test(reason)) {
+        const key = reverse.get(sessionId);
+        if (key && state.sessions[key] === sessionId) {
+          delete state.sessions[key];
+          reverse.delete(sessionId);
+          if (state.sessionMeta) delete state.sessionMeta[key];
+          saveState();
+          log(`[session-heal] DSH 已无会话 ${sessionId}，丢弃 ${key} 的失效映射；下一条消息将自动新建会话`);
+        }
+      }
     });
   }
 
@@ -9436,13 +9451,13 @@ async function main() {
     return biliHubCache;
   }
 
-  async function hubCall(pathname, { method = 'GET', body } = {}) {
+  async function hubCall(pathname, { method = 'GET', body, timeoutMs = 20000 } = {}) {
     const { base, token } = biliHub();
     const res = await fetch(`${base}${pathname}`, {
       method,
       headers: { 'content-type': 'application/json', ...(token ? { 'x-hub-token': token } : {}) },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(20000)
+      signal: AbortSignal.timeout(timeoutMs)
     });
     const text = await res.text();
     let data = null;
@@ -9506,14 +9521,18 @@ async function main() {
       const key = `private:${event.user_id}`;
       log(`B站动态审核：主人批准，开始发布草稿 ${pending.id}`);
       try {
-        await hubCall('/api/bili/draft/approve', { method: 'POST', body: {} });
+        // 发动态含图片上传，hub 侧 runBiliCli 允许 180s；这里必须比它长，
+        // 否则桥接先超时放弃、服务端仍在发，用户会误以为失败并重试（有重复发布风险）。
+        await hubCall('/api/bili/draft/approve', { method: 'POST', body: {}, timeoutMs: 195000 });
         appendPlatformEventV2(key, '主人回了「发」，B站动态已按草稿提交发布。这件事已经办完，别再问「发不发」，随后收到的表情也不是对这件事的回复。', plainText);
       } catch (e) {
         log(`B站动态发布失败：${e.message}`);
+        const rateHint = /-509|过于频繁|请求频繁|rate.?limit/i.test(e.message)
+          ? '\n这是 B站限频，等 5~10 分钟再试更容易过。' : '';
         try {
           await bot.request('send_private_msg', {
             user_id: Number(event.user_id),
-            message: `发布失败：${e.message}\n草稿还留着，可以修好后再回「发」。`
+            message: `发布失败：${e.message}${rateHint}\n草稿还留着，稍后再回「发」可原样重试。`
           });
         } catch { /* ignore */ }
         appendPlatformEventV2(key, `主人回了「发」，但发布失败（${e.message}），草稿还留着。别当成已发布。`, plainText);

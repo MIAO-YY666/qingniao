@@ -4,9 +4,10 @@
 # start : 写回 doctor 开关 → 启用/补装 BloomHub-KeepAlive → 立即触发
 #         一次任务（由计划任务托管拉起整栈，避免交互式 shell 起的服务
 #         被会话回收）→ 轮询 :3160 / :3100 直到就绪。
-#         启动链路只有这一条：保活任务可能因撞 doctor.lock 而排队，等它
-#         跑完即可；超时如实报错，绝不在交互式会话里再跑一遍
-#         ensure-running --force（两条 --force 会绕过 10 分钟去抖锁并发抢起）。
+#         启动链路只有这一条：保活任务撞 doctor.lock 时会被「跳过」（不是排队），
+#         所以任务跑完但端口未起会补触发一次同一任务；超时如实报错，绝不在
+#         交互式会话里再跑一遍 ensure-running --force（两条 --force 会绕过
+#         10 分钟去抖锁并发抢起）。
 # stop  : 先关 doctor 开关并禁用保活任务（否则 5 分钟内服务会被自动
 #         拉回，且 doctor 会把被禁用的任务重新启用）→ 按 pid / lock
 #         精确停 hub 与桥接 → 清理陈旧锁。
@@ -192,21 +193,36 @@ if (-not $enabled) { throw '保活任务启用失败，整栈启动已中止' }
 
 Write-Host '--- 2/3 立即触发一次保活任务（唯一的启动链路）---'
 Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
-Write-Host '  已触发，等待 :3160 / :3100 就绪（最多 60 秒）…'
+Write-Host '  已触发，等待 :3160 / :3100 就绪（最多 180 秒，冷启动含 DSH 桌面端）…'
 
-# 只等这一条链路：任务与 5 分钟周期体检撞 doctor.lock 时会排队，属正常，
-# 等它跑完即可。不在交互式会话里补跑 ensure-running --force —— 两条 --force
-# 会绕过 10 分钟去抖锁，并发重复拉起 QQ / DSH / 整栈，也把「任务托管」的意义抵消掉。
-$timeoutSec = 60
+# 只等这一条链路，不补跑 ensure-running --force（两条 --force 会绕过 10 分钟
+# 去抖锁，并发重复拉起 QQ / DSH / 整栈，也把「任务托管」的意义抵消掉）。
+# 旧版 60s 窗口短于整栈冷启动耗时（QQ + SnowLuma + DSH 桌面端 + hub + 桥接），
+# 会把「稍后自己起来了」误报成启动失败，放宽到 180s。
+# doctor 撞 doctor.lock 是「直接跳过」而非排队：任务跑完但端口仍未起时，
+# 补触发一次同一任务（仍走唯一链路，不绕过锁），避免干等下一个 5 分钟周期。
+$timeoutSec = 180
 $startAt = Get-Date
 $deadline = $startAt.AddSeconds($timeoutSec)
 $ready = $false
 $nextReportAt = 15
+$infoAtStart = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
+$lastRunAtStart = if ($infoAtStart) { $infoAtStart.LastRunTime } else { [datetime]::MinValue }
+$retriggerDone = $false
 while ((Get-Date) -lt $deadline) {
   if ((Test-Port 3160) -and (Test-Port 3100)) { $ready = $true; break }
   $elapsed = [int]((Get-Date) - $startAt).TotalSeconds
+  if (-not $retriggerDone -and $elapsed -ge 45) {
+    $tNow = Get-KeepAliveTask
+    $iNow = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
+    if ($tNow -and $tNow.State -eq 'Ready' -and $iNow -and $iNow.LastRunTime -gt $lastRunAtStart) {
+      Write-Host '  任务已跑完但服务未就绪（多半撞 doctor.lock 被跳过），补触发一次…'
+      Start-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+      $retriggerDone = $true
+    }
+  }
   if ($elapsed -ge $nextReportAt) {
-    Write-Host ('  已等待 ' + $elapsed + ' 秒，保活任务仍在启动或排队…')
+    Write-Host ('  已等待 ' + $elapsed + ' 秒，整栈仍在启动（QQ / SnowLuma / DSH / hub / 桥接）…')
     $nextReportAt += 15
   }
   Start-Sleep -Seconds 2
@@ -214,9 +230,9 @@ while ((Get-Date) -lt $deadline) {
 
 if (-not $ready) {
   $taskNow = Get-KeepAliveTask
-  Write-Host ('  60 秒内未就绪。任务当前状态：' + $(if ($taskNow) { $taskNow.State } else { '不存在' })) -ForegroundColor Yellow
+  Write-Host ('  180 秒内未就绪。任务当前状态：' + $(if ($taskNow) { $taskNow.State } else { '不存在' })) -ForegroundColor Yellow
   Write-Host '  没有走第二条启动链路，避免与保活任务并发重复拉起。' -ForegroundColor Yellow
-  Write-Host '  请查看 logs\doctor.log 与 logs\ensure-running.log；常见原因是任务撞 doctor.lock 排队或 QQ 未登录。' -ForegroundColor Yellow
+  Write-Host '  请查看 logs\doctor.log 与 logs\ensure-running.log；常见原因是任务撞 doctor.lock 被跳过或 QQ 未登录。' -ForegroundColor Yellow
   Write-Host '  可稍等片刻重新双击 start-all.bat，或运行 node scripts\doctor.mjs --json 看体检结果。' -ForegroundColor Yellow
   Get-ServiceState | Out-Null
   exit 1

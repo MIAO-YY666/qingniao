@@ -134,6 +134,11 @@ export function createBiliDraft({ root, log, qqSocial, runBiliCli, ownerQQ, dele
       status: 'pending',
       createdAt: Date.now(),
     };
+    // 覆盖前把旧草稿（尤其是发布失败的那条）留进历史，别静默丢记录。
+    if (d.current) {
+      d.history.unshift(d.current);
+      d.history = d.history.slice(0, 30);
+    }
     d.current = draft;
     save(d);
     await pushForReview(draft);
@@ -146,17 +151,28 @@ export function createBiliDraft({ root, log, qqSocial, runBiliCli, ownerQQ, dele
     const d = load();
     expireIfStale(d);
     const draft = d.current;
-    if (!draft || draft.status !== 'pending') throw new Error('当前没有待审草稿（可能已过期或已处理）');
+    // failed = 上次发布失败，允许原样重试；不重写草稿、也不会重复生成。
+    if (!draft || !['pending', 'failed'].includes(draft.status)) {
+      throw new Error('当前没有待处理草稿（可能已过期或已处理）');
+    }
 
     const pics = draft.images || (draft.image ? [draft.image] : []);
     const args = ['send-dynamic', '--text', draft.text];
     for (const p of pics) args.push('--image', p);
     const r = await runBiliCli(args);
     if (!r.ok) {
+      // bili_cli 旧版把真实原因放在 result.error、顶层没有 error；两边都要兜住，
+      // 否则 QQ 里只会看到笼统的「发布失败」，分不清限频 / 凭据 / 网络问题。
+      const detail = String(
+        r.error || r?.result?.error || r?.result?.message || 'B站发布接口返回失败（未给出原因）'
+      );
       draft.status = 'failed';
-      draft.error = String(r.error || '发布失败');
+      draft.error = detail;
+      draft.attempts = (draft.attempts || 0) + 1;
+      draft.lastAttemptAt = Date.now();
       save(d);
-      throw new Error(draft.error);
+      log(`[bili-draft] 草稿 ${draft.id} 第 ${draft.attempts} 次发布失败：${detail}`);
+      throw new Error(detail);
     }
     draft.status = 'published';
     draft.publishedAt = Date.now();
@@ -224,11 +240,12 @@ export function createBiliDraft({ root, log, qqSocial, runBiliCli, ownerQQ, dele
     return draft;
   }
 
-  /** 当前待审草稿（给桥接判断用，不做推送） */
+  /** 待处理草稿：pending，或上次发布失败的 failed（后者可直接回「发」原样重试） */
   function pending() {
     const d = load();
     if (expireIfStale(d)) return null;
-    return d.current && d.current.status === 'pending' ? d.current : null;
+    const cur = d.current;
+    return cur && (cur.status === 'pending' || cur.status === 'failed') ? cur : null;
   }
 
   function history() {

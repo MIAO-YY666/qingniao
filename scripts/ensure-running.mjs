@@ -257,7 +257,15 @@ async function ensureDshDesktop() {
   }
   log('启动 DeepSeek Harness 桌面客户端…');
   spawnDetached(exe, [], path.dirname(exe), { hidden: false });
-  // 内嵌 web 就绪探测：hub 的 dsh-link（固定 3080）会自动发现它
+  // 冷启动顺序是 dshDesktop → hub → bridge，而 dsh-link :3080 由 hub 提供。
+  // hub 还没起时探 :3080 必然 30 次全失败，白等 120s 会让 start-all.bat 的
+  // 等待窗口超时、把「稍后自己会起来」误报成启动失败。这里只保证桌面端已拉起，
+  // 内嵌 web 的就绪交给 hub 起来后的 dsh-link 自动发现 + 5 分钟体检兜底。
+  if (!(await hubUp())) {
+    log('hub 尚未启动，内嵌 web 交给 dsh-link 自动发现（保活任务稍后会再试）');
+    return true;
+  }
+  // hub 已在跑（热修复路径）：正常做内嵌 web 就绪探测
   for (let i = 0; i < 30; i++) {
     await sleep(4000);
     const hb = await healthz(`http://127.0.0.1:${LINK_PORT}/healthz`, 2500);
